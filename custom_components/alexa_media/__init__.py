@@ -1,3 +1,4 @@
+
 """
 Support to interface with Alexa Devices.
 
@@ -354,8 +355,7 @@ async def async_setup_entry(hass, config_entry):
     uuid_dict = await calculate_uuid(hass, email, url)
     uuid = uuid_dict["uuid"]
     hass.data[DATA_ALEXAMEDIA]["accounts"][email]["second_account_index"] = uuid_dict[
-        "index"
-    ]
+        "index"]
     login: AlexaLogin = hass.data[DATA_ALEXAMEDIA]["accounts"][email].get(
         "login_obj",
         AlexaLogin(
@@ -395,6 +395,18 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
     last_dnd_update_times: dict[str, datetime] = {}
     pending_dnd_updates: dict[str, bool] = {}
     dnd_update_lock = asyncio.Lock()
+
+    async def safe_get_network_details(login_obj: AlexaLogin):
+        """Return network details or None; never raise."""
+        try:
+            return await AlexaAPI.get_network_details(login_obj)
+        except Exception as e:  # pylint: disable=broad-except
+            _LOGGER.warning(
+                "%s: get_network_details failed/empty; skipping discovery this run: %s",
+                hide_email(login_obj.email),
+                e,
+            )
+            return None
 
     async def async_update_data() -> Optional[AlexaEntityData]:
         # noqa pylint: disable=too-many-branches
@@ -452,8 +464,13 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
             AlexaAPI.get_device_preferences(login_obj),
             AlexaAPI.get_dnd_state(login_obj),
         ]
+        appended_auth = False
+        appended_entity_state = False
+        appended_network = False
+
         if new_devices:
             tasks.append(AlexaAPI.get_authentication(login_obj))
+            appended_auth = True
 
         entities_to_monitor = set()
         for sensor in hass.data[DATA_ALEXAMEDIA]["accounts"][email]["entities"][
@@ -483,11 +500,12 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
             if guard.enabled:
                 entities_to_monitor.add(guard.unique_id)
 
-        if entities_to_monitor:
-            tasks.append(get_entity_data(login_obj, list(entities_to_monitor)))
-
         if should_get_network:
-            tasks.append(AlexaAPI.get_network_details(login_obj))
+            tasks.append(safe_get_network_details(login_obj))
+            appended_network = True
+        elif entities_to_monitor:
+            tasks.append(get_entity_data(login_obj, list(entities_to_monitor)))
+            appended_entity_state = True
 
         try:
             # Note: asyncio.TimeoutError and aiohttp.ClientError are already
@@ -501,52 +519,51 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                     *optional_task_results,
                 ) = await asyncio.gather(*tasks)
 
+                idx = 0
+                if appended_auth:
+                    auth_info = optional_task_results[idx]; idx += 1
+                api_devices = None
+                if appended_network:
+                    api_devices = optional_task_results[idx]; idx += 1
+                if appended_entity_state:
+                    entity_state = optional_task_results[idx]; idx += 1
+
                 if should_get_network:
                     _LOGGER.debug(
                         "Alexa entities have been loaded. Prepared for discovery."
                     )
-                    api_devices = optional_task_results.pop()
                     if not api_devices:
                         _LOGGER.warning(
-                            "%s: Alexa API returned an unexpected response while getting connected devices.",
+                            "%s: Skipping network discovery (empty/failed). Proceeding without it.",
                             hide_email(email),
                         )
-                    alexa_entities = parse_alexa_entities(api_devices)
-                    hass.data[DATA_ALEXAMEDIA]["accounts"][email]["devices"].update(
-                        alexa_entities
-                    )
-                    hass.data[DATA_ALEXAMEDIA]["accounts"][email][
-                        "should_get_network"
-                    ] = False
+                        hass.data[DATA_ALEXAMEDIA]["accounts"][email][
+                            "should_get_network"
+                        ] = False
+                    else:
+                        alexa_entities = parse_alexa_entities(api_devices)
+                        hass.data[DATA_ALEXAMEDIA]["accounts"][email]["devices"].update(
+                            alexa_entities
+                        )
+                        hass.data[DATA_ALEXAMEDIA]["accounts"][email][
+                            "should_get_network"
+                        ] = False
 
-                    # First run is a special case. Get the state of all entities(including disabled)
-                    # This ensures all entities have state during startup without needing to request coordinator refresh
-                    for type_of_entity, entities in alexa_entities.items():
-                        if type_of_entity == "guard" or extended_entity_discovery:
-                            for entity in entities:
-                                entities_to_monitor.add(entity.get("id"))
-                    entity_state = await get_entity_data(
-                        login_obj, list(entities_to_monitor)
-                    )
-                elif entities_to_monitor:
-                    entity_state = optional_task_results.pop()
+                        # First run is a special case. Get the state of all entities(including disabled)
+                        for type_of_entity, entities in alexa_entities.items():
+                            if type_of_entity == "guard" or extended_entity_discovery:
+                                for entity in entities:
+                                    eid = entity.get("id")
+                                    if eid:
+                                        entities_to_monitor.add(eid)
+                        if entities_to_monitor:
+                            entity_state = await get_entity_data(
+                                login_obj, list(entities_to_monitor)
+                            )
 
-                if new_devices:
-                    auth_info = optional_task_results.pop()
-                    _LOGGER.debug(
-                        "%s: Found %s devices, %s bluetooth",
-                        hide_email(email),
-                        len(devices) if devices is not None else "",
-                        (
-                            len(bluetooth.get("bluetoothStates", []))
-                            if bluetooth is not None
-                            else ""
-                        ),
-                    )
-
-            await process_notifications(login_obj, raw_notifications)
-            # Process last_called data to fire events
-            await update_last_called(login_obj)
+                await process_notifications(login_obj, raw_notifications)
+                # Process last_called data to fire events
+                await update_last_called(login_obj)
         except (AlexapyLoginError, JSONDecodeError):
             _LOGGER.debug(
                 "%s: Alexa API disconnected; attempting to relogin : status %s",
@@ -637,9 +654,15 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                         ].setdefault(serial, {"dnd": True})
 
                         break
-            hass.data[DATA_ALEXAMEDIA]["accounts"][email]["auth_info"] = device[
-                "auth_info"
-            ] = auth_info
+            # Consolidamos el valor que vamos a guardar
+            auth = auth_info if auth_info is not None else hass.data[DATA_ALEXAMEDIA]["accounts"][email].get("auth_info")
+            
+            # Guardamos en la cuenta
+            hass.data[DATA_ALEXAMEDIA]["accounts"][email]["auth_info"] = auth
+            
+            # Guardamos en el device con guardas
+            if isinstance(device, dict):
+                device["auth_info"] = auth
             hass.data[DATA_ALEXAMEDIA]["accounts"][email]["devices"]["media_player"][
                 serial
             ] = device
@@ -786,8 +809,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
             len(notifications),
             dt.as_local(
                 hass.data[DATA_ALEXAMEDIA]["accounts"][email]["notifications"][
-                    "process_timestamp"
-                ]
+                    "process_timestamp"]
             ),
         )
 
@@ -1387,7 +1409,11 @@ async def async_unload_entry(hass, entry) -> bool:
                 await notify_async_unload_entry(hass, entry)
             else:
                 _LOGGER.debug("Forwarding unload entry to %s", component)
-                await hass.config_entries.async_forward_entry_unload(entry, component)
+                try:
+                    await hass.config_entries.async_forward_entry_unload(entry, component)
+                except ValueError:
+                    # Platform was never loaded (likely because setup failed before)
+                    _LOGGER.debug("Platform %s was never loaded; skipping unload.", component)
         except Exception as ex:
             _LOGGER.error("Error unloading: %s", component)
     await close_connections(hass, email)
