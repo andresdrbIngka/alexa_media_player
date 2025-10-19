@@ -108,3 +108,4 @@ venv.bak/
 .DS_Store
 coverage.lcov
 custom_components/test
+/.vs
